@@ -4,11 +4,16 @@ const https = require("https");
 const net = require("net");
 
 const RADIO_BROWSER_HOST = "de1.api.radio-browser.info";
+const APPLE_SEARCH_HOST = "itunes.apple.com";
 const STATION_UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const TECHNICAL_TITLE_PATTERN =
+  /[#<>]|(?:https?:\/\/|www\.)|(?:streamtitle|streamurl|icy(?:-metadata|-metaint)?|bitrate)\s*[:=]|^\s*icy\s+\d{3}\b/i;
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const metadataCache = new Map();
+const artworkCache = new Map();
 const METADATA_CACHE_MS = 15_000;
+const ARTWORK_CACHE_MS = 60 * 60 * 1000;
 
 function isPublicIPv4(address) {
   const [first, second, third] = address.split(".").map(Number);
@@ -117,15 +122,15 @@ async function requestUrl(url, headers, timeoutMs) {
   });
 }
 
-function readJsonResponse(response) {
+function readJsonResponse(response, timeoutMs = 1_500) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let totalBytes = 0;
     let settled = false;
     const timeout = setTimeout(() => {
-      finish(new Error("Radio Browser response timed out"));
+      finish(new Error("JSON provider response timed out"));
       response.destroy();
-    }, 1_500);
+    }, timeoutMs);
 
     function finish(error, value) {
       if (settled) return;
@@ -138,7 +143,7 @@ function readJsonResponse(response) {
     response.on("data", (chunk) => {
       totalBytes += chunk.length;
       if (totalBytes > 128 * 1024) {
-        finish(new Error("Radio Browser response was too large"));
+        finish(new Error("JSON provider response was too large"));
         response.destroy();
         return;
       }
@@ -218,11 +223,50 @@ function parseStreamTitle(metadata) {
   const title = match[2].trim();
   if (
     !title ||
+    TECHNICAL_TITLE_PATTERN.test(title) ||
     /^(?:unknown|now\s+playing\s+info\s+goes\s+here)$/i.test(title)
   ) {
     return null;
   }
   return title;
+}
+
+function getSafeArtworkUrl(value) {
+  try {
+    const url = new URL(value);
+    if (url.protocol !== "https:" || url.username || url.password) return null;
+    return url.toString();
+  } catch (error) {
+    return null;
+  }
+}
+
+function parseStreamArtwork(metadata) {
+  const normalizedMetadata = metadata.replace(/\0/g, "");
+  const explicitArtwork = normalizedMetadata.match(
+    /(?:StreamArt|StreamImage|StreamArtwork|CoverArt|CoverURL|Artwork|ImageUrl|AlbumArt|AlbumImage)\s*=\s*(['"])(.*?)\1/i
+  );
+  if (explicitArtwork) return getSafeArtworkUrl(explicitArtwork[2]);
+
+  const streamUrl = normalizedMetadata.match(
+    /StreamUrl\s*=\s*(['"])(.*?)\1/i
+  );
+  if (!streamUrl) return null;
+
+  try {
+    const url = new URL(streamUrl[2]);
+    if (!/\.(?:avif|gif|jpe?g|png|webp)$/i.test(url.pathname)) return null;
+    return getSafeArtworkUrl(url.toString());
+  } catch (error) {
+    return null;
+  }
+}
+
+function parseStreamMetadata(metadata) {
+  return {
+    title: parseStreamTitle(metadata),
+    artworkUrl: parseStreamArtwork(metadata),
+  };
 }
 
 function readIcyTitle(response, request, metadataInterval) {
@@ -231,7 +275,10 @@ function readIcyTitle(response, request, metadataInterval) {
     let audioBytesRemaining = metadataInterval;
     let metadataBytesRemaining = 0;
     let metadataChunks = [];
-    const timeout = setTimeout(() => finish(null, null), 5_500);
+    const timeout = setTimeout(
+      () => finish(null, { title: null, artworkUrl: null }),
+      5_500
+    );
 
     function finish(error, title) {
       if (settled) return;
@@ -277,11 +324,11 @@ function readIcyTitle(response, request, metadataInterval) {
         offset += metadataBytes;
 
         if (metadataBytesRemaining === 0) {
-          const title = parseStreamTitle(
+          const streamMetadata = parseStreamMetadata(
             Buffer.concat(metadataChunks).toString("utf8")
           );
-          if (title) {
-            finish(null, title);
+          if (streamMetadata.title || streamMetadata.artworkUrl) {
+            finish(null, streamMetadata);
           } else {
             audioBytesRemaining = metadataInterval;
           }
@@ -290,7 +337,10 @@ function readIcyTitle(response, request, metadataInterval) {
     }
 
     response.on("data", onData);
-    response.once("end", () => finish(null, null));
+    response.once(
+      "end",
+      () => finish(null, { title: null, artworkUrl: null })
+    );
     response.once("error", (error) => finish(error));
     request.once("error", (error) => finish(error));
   });
@@ -311,6 +361,46 @@ async function getCurrentTrack(station) {
     return null;
   }
   return readIcyTitle(stream.response, stream.request, metadataInterval);
+}
+
+async function getTrackArtwork(title) {
+  const cacheKey = title.trim().toLowerCase();
+  const cached = artworkCache.get(cacheKey);
+  if (cached && Date.now() - cached.checkedAt < ARTWORK_CACHE_MS) {
+    return cached.artworkUrl;
+  }
+
+  const url = new URL(`https://${APPLE_SEARCH_HOST}/search`);
+  url.searchParams.set("term", title);
+  url.searchParams.set("entity", "song");
+  url.searchParams.set("limit", "1");
+
+  try {
+    const { request, response } = await requestUrl(
+      url,
+      {
+        Accept: "application/json",
+        "User-Agent": "World Web Radio/1.0",
+      },
+      1_000
+    );
+    if (response.statusCode !== 200) {
+      response.destroy();
+      request.destroy();
+      throw new Error(`Apple Search returned ${response.statusCode}`);
+    }
+
+    const result = await readJsonResponse(response, 1_000);
+    const artworkUrl = getSafeArtworkUrl(
+      result.results?.[0]?.artworkUrl100
+    );
+    artworkCache.set(cacheKey, { artworkUrl, checkedAt: Date.now() });
+    return artworkUrl;
+  } catch (error) {
+    console.warn("Unable to retrieve track artwork", error);
+    artworkCache.set(cacheKey, { artworkUrl: null, checkedAt: Date.now() });
+    return null;
+  }
 }
 
 function jsonResponse(statusCode, body, cacheControl = "no-store") {
@@ -341,8 +431,14 @@ exports.handler = async (event) => {
 
   try {
     const station = await getStation(stationUuid);
-    const title = await getCurrentTrack(station);
-    const body = { title };
+    const track = await getCurrentTrack(station);
+    const artworkUrl =
+      track?.artworkUrl ||
+      (track?.title ? await getTrackArtwork(track.title) : null);
+    const body = {
+      title: track?.title || null,
+      artworkUrl,
+    };
     metadataCache.set(stationUuid, { body, checkedAt: Date.now() });
     return jsonResponse(200, body, "public, max-age=15");
   } catch (error) {
@@ -352,3 +448,4 @@ exports.handler = async (event) => {
 };
 
 exports.parseStreamTitle = parseStreamTitle;
+exports.parseStreamMetadata = parseStreamMetadata;
